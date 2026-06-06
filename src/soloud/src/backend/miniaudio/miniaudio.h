@@ -21601,12 +21601,24 @@ static ma_result ma_context_get_MMDevice__wasapi(ma_context* pContext, ma_device
     The community has reported that this seems to fix the crash. There are future plans to move all WASAPI operation
     over to a single thread to make everything safer, but in the meantime while we wait for that to come online I'm
     happy enough to use this hack instead.
+
+    BETCLIC PATCH: only balance the CoInitializeEx when it actually added a reference (S_OK or S_FALSE).
+    When this function runs on a thread that already lives in a different COM apartment — e.g. Flutter's
+    merged UI/platform thread, which is STA — CoInitializeEx(COINIT_MULTITHREADED) returns
+    RPC_E_CHANGED_MODE WITHOUT adding a reference. The unconditional CoUninitialize below then stole a
+    reference from the caller's apartment on every call, eventually tearing the STA down and killing
+    every COM/WinRT consumer on that thread (WebView2, Windows.Graphics.Capture, DispatcherQueue).
+    Per the CoInitializeEx contract, RPC_E_CHANGED_MODE must NOT be balanced with CoUninitialize.
     */
-    ma_CoInitializeEx(pContext, NULL, MA_COINIT_VALUE);
     {
-        hr = ma_CoCreateInstance(pContext, &MA_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &MA_IID_IMMDeviceEnumerator, (void**)&pDeviceEnumerator);
+        HRESULT hrCoInit = ma_CoInitializeEx(pContext, NULL, MA_COINIT_VALUE);
+        {
+            hr = ma_CoCreateInstance(pContext, &MA_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &MA_IID_IMMDeviceEnumerator, (void**)&pDeviceEnumerator);
+        }
+        if (hrCoInit == S_OK || hrCoInit == S_FALSE) {
+            ma_CoUninitialize(pContext);
+        }
     }
-    ma_CoUninitialize(pContext);
 
     if (FAILED(hr)) {   /* <-- This is checking the call above to ma_CoCreateInstance(). */
         ma_log_postf(ma_context_get_log(pContext), MA_LOG_LEVEL_ERROR, "[WASAPI] Failed to create IMMDeviceEnumerator.\n");
